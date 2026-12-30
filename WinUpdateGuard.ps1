@@ -17,7 +17,7 @@
 # METADATA & CONFIGURATION
 # ==============================================================================
 $ScriptName      = "WinUpdateGuard"
-$ScriptVersion   = "1.4.2"
+$ScriptVersion   = "1.5.0"
 $ScriptAuthor    = "Juan Ignacio Peralta / grapako"
 $ScriptAssistant = "Gemini Neon (High), Claude Opus 5.6 (High)"
 $DataFormat      = 4
@@ -130,7 +130,6 @@ $script:StepFailures  = @()
 $script:StepNotes     = @()
 $script:StartupDrifts = @()
 $script:AllowSystemFallback = $false
-$script:LockMethod          = $null
 
 # Clears the list of failed steps before an action.
 function Start-ChangeSet {
@@ -324,26 +323,6 @@ function Grant-RegKeyAdminControl {
     }
 }
 
-function Add-RegKeySystemDeny {
-    param([string]$SubKeyPath)
-    Grant-RegKeyAdminControl -SubKeyPath $SubKeyPath
-    $k = Open-HklmKey -SubKeyPath $SubKeyPath -Rights "ChangePermissions, ReadPermissions"
-    try {
-        $acl  = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
-        $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
-            $SID_SYSTEM,
-            [System.Security.AccessControl.RegistryRights]"SetValue, CreateSubKey, Delete, ChangePermissions, TakeOwnership",
-            [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
-            [System.Security.AccessControl.PropagationFlags]::None,
-            [System.Security.AccessControl.AccessControlType]::Deny
-        )
-        $acl.AddAccessRule($rule)
-        $k.SetAccessControl($acl)
-    } finally {
-        $k.Close()
-    }
-}
-
 # Writes only the sections that were modified (Set-Acl rewrites them all).
 function Set-FileSecurityObject {
     param([string]$FilePath, $Security)
@@ -369,29 +348,6 @@ function Set-FileSddl {
     $sec = New-Object System.Security.AccessControl.FileSecurity
     $sec.SetSecurityDescriptorSddlForm($Sddl, $AclSections)
     Set-FileSecurityObject -FilePath $FilePath -Security $sec
-}
-
-function Add-FileSystemDeny {
-    param([string]$FilePath)
-    [void](Enable-AdminPrivileges)
-    $own = New-Object System.Security.AccessControl.FileSecurity
-    $own.SetOwner($SID_ADMINS)
-    Set-FileSecurityObject -FilePath $FilePath -Security $own
-
-    $acl = Get-Acl -LiteralPath $FilePath -ErrorAction Stop
-    $allowAdmin = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $SID_ADMINS,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $denySystem = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $SID_SYSTEM,
-        [System.Security.AccessControl.FileSystemRights]"Write, Delete, ChangePermissions, TakeOwnership",
-        [System.Security.AccessControl.AccessControlType]::Deny
-    )
-    $acl.SetAccessRule($allowAdmin)
-    $acl.AddAccessRule($denySystem)
-    Set-FileSecurityObject -FilePath $FilePath -Security $acl
 }
 
 # ==============================================================================
@@ -616,6 +572,7 @@ function Get-TaskStatusList {
     }
 }
 
+# Versions up to 1.4.2 could lock these tasks. That lock is no longer used; it is recognised only to remove it.
 function Test-RebootTaskLocked {
     param([string]$Name, [bool]$HasFile, [bool]$HasCache)
     try {
@@ -627,10 +584,9 @@ function Test-RebootTaskLocked {
 
 # Runs Windows' own schtasks.exe once as SYSTEM through a temporary task that is always deleted.
 function Invoke-TaskChangeAsSystem {
-    param([string]$Name, [bool]$Enabled, [switch]$InRoot)
+    param([string]$Name, [bool]$Enabled)
     if ($Name -notmatch "^[A-Za-z0-9_]+$") { throw "unexpected task name" }
     $switchText = if ($Enabled) { "/ENABLE" } else { "/DISABLE" }
-    $target     = if ($InRoot) { "\$Name" } else { "$TaskFolder\$Name" }
     $tempName   = "WinUpdateGuard_Temp_" + [guid]::NewGuid().ToString("N")
     $service    = New-Object -ComObject "Schedule.Service"
     $service.Connect()
@@ -645,7 +601,7 @@ function Invoke-TaskChangeAsSystem {
     $definition.Settings.StopIfGoingOnBatteries     = $false
     $action = $definition.Actions.Create(0)
     $action.Path      = Join-Path $env:SystemRoot "System32\schtasks.exe"
-    $action.Arguments = "/Change /TN `"$target`" $switchText"
+    $action.Arguments = "/Change /TN `"$TaskFolder\$Name`" $switchText"
     $registered = $false
     try {
         [void]$root.RegisterTaskDefinition($tempName, $definition, 6, "S-1-5-18", $null, 5)
@@ -695,7 +651,7 @@ function Set-RebootTaskEnabled {
             if (-not (Test-TaskEnabledIs -Name $Name -Expected $Enabled)) { throw "Windows kept the previous state" }
         } catch {
             $firstError = $_.Exception.Message
-            if (-not $script:AllowSystemFallback) { throw "$firstError Strict Hardened Lock (Main Menu -> [4] -> [2]) can retry with the SYSTEM account." }
+            if (-not $script:AllowSystemFallback) { throw "$firstError Strict Block (Main Menu -> [4] -> [2]) can retry with the SYSTEM account." }
             Invoke-TaskChangeAsSystem -Name $Name -Enabled $Enabled
             if (-not (Test-TaskEnabledIs -Name $Name -Expected $Enabled)) { throw "Windows kept the previous state, even with the SYSTEM account" }
             Add-StepNote "Task '$Name' was $word with the SYSTEM account, because Windows denied it to administrators."
@@ -705,21 +661,14 @@ function Set-RebootTaskEnabled {
     }
 }
 
-# Turns off every restart task that is on; lifts our own lock only while doing it.
+# Turns off every restart task that is on, after removing any lock left by an older version.
 function Disable-RebootTasks {
+    Unlock-RebootTaskAcls
     foreach ($t in @(Get-TaskStatusList)) {
-        $hadLock = $t.Locked
-        if ($hadLock -and $t.State -in @("Enabled", "Unreadable")) {
-            Unlock-RebootTaskAcls -OnlyName $t.Name
-            $t = @(Get-TaskStatusList | Where-Object { $_.Name -eq $t.Name })[0]
-        }
         if ($t.State -eq "Unreadable") {
             Add-StepFailure "Task '$($t.Name)' is registered but could not be read: $($t.Message)"
         } elseif ($t.State -eq "Enabled") {
             Set-RebootTaskEnabled -Name $t.Name -Enabled $false
-        }
-        if ($hadLock -and -not (Test-RebootTaskLocked -Name $t.Name -HasFile $t.HasFile -HasCache $t.HasCache) -and $script:AllowSystemFallback) {
-            [void](Lock-RebootTaskAcls -OnlyName $t.Name)
         }
     }
 }
@@ -895,8 +844,6 @@ function Get-LiveState {
     $registered = @($tasks | Where-Object { $_.State -ne "NotRegistered" })
     $active     = @($tasks | Where-Object { $_.State -eq "Enabled" })
     $unreadable = @($tasks | Where-Object { $_.State -eq "Unreadable" })
-    $lockable   = @($tasks | Where-Object { $_.Name -match "^Reboot" })
-    $locked     = @($lockable | Where-Object { $_.Locked })
     $tasksSafe  = ($registered.Count -gt 0 -and $active.Count -eq 0 -and $unreadable.Count -eq 0)
     $taskText   = "$($active.Count) of $($registered.Count) restart tasks active, $($unreadable.Count) unreadable"
 
@@ -904,13 +851,10 @@ function Get-LiveState {
     if (-not $policiesOn)      { $missing += "restart policies" }
     if ($keeper -ne "On")      { $missing += "24-hour Active Hours" }
     if (-not $tasksSafe)       { $missing += "restart tasks ($taskText)" }
-    $allLocked = ($lockable.Count -gt 0 -and $locked.Count -eq $lockable.Count)
 
     $sweeps    = ($keeper -eq "On" -and (Test-KeeperSweeps))
-    if ($missing.Count -eq 0 -and $allLocked) {
-        $rebootMode = "Strict Hardened Lock (Policies + 24h Active Hours + Tasks Disabled + Locked)"
-    } elseif ($missing.Count -eq 0 -and $sweeps) {
-        $rebootMode = "Strict Hourly Guard (Policies + 24h Active Hours + Tasks Disabled + Re-checked Every Hour)"
+    if ($missing.Count -eq 0 -and $sweeps) {
+        $rebootMode = "Strict Block (Policies + 24h Active Hours + Tasks Disabled + Re-checked Every Hour)"
     } elseif ($missing.Count -eq 0) {
         $rebootMode = "Standard Block (Policies + 24h Active Hours + Tasks Disabled)"
     } elseif ($policiesOn -or $keeper -ne "Off") {
@@ -937,7 +881,6 @@ function Get-LiveState {
         UsoSvcStart       = Format-StartType $usoStart
         WaaSMedicStart    = Format-StartType $waasStart
         RebootTasks       = $taskText
-        AclLocked         = "$($locked.Count) of $($lockable.Count)"
         Keeper            = $keeper
         Sweeps            = $sweeps
         PoliciesOn        = $policiesOn
@@ -1031,16 +974,8 @@ function Ensure-InitialBackup {
         foreach ($s in $ManagedServices) { $svcSnapshot[$s] = Get-ServiceStartType -ServiceName $s }
 
         $taskSnapshot = @{}
-        $fileSddl     = @{}
-        $cacheSddl    = @{}
         foreach ($t in $state.Tasks) {
             $taskSnapshot[$t.Name] = $t.State
-            try {
-                if ($t.HasFile)  { $fileSddl[$t.Name]  = Get-FileSddl -FilePath (Join-Path $TaskFilesDir $t.Name) }
-                if ($t.HasCache) { $cacheSddl[$t.Name] = Get-RegKeySddl -SubKeyPath "$TaskCacheTree\$($t.Name)" }
-            } catch {
-                Write-Host "  [NOTE] Permissions of task '$($t.Name)' could not be saved; the strict lock will skip it." -ForegroundColor Yellow
-            }
         }
 
         Save-ToolData -Changes @{ Original = [PSCustomObject]@{
@@ -1056,8 +991,6 @@ function Ensure-InitialBackup {
             Registry         = $regSnapshot
             Services         = $svcSnapshot
             Tasks            = $taskSnapshot
-            TaskFileSddl     = $fileSddl
-            TaskCacheSddl    = $cacheSddl
             Defender         = Get-DefenderPreference
         } }
         Write-Host "  [OK] Original settings saved and verified." -ForegroundColor Green
@@ -1136,7 +1069,6 @@ function Update-ConfigLog {
                 Service_UsoSvc       = $state.UsoSvcStart
                 Service_WaaSMedicSvc = $state.WaaSMedicStart
                 RebootTasks          = $state.RebootTasks
-                RebootTasksLocked    = $state.AclLocked
                 ActiveHoursKeeper    = $state.Keeper
             }
         }
@@ -1159,7 +1091,6 @@ function Test-ConfigDrift {
         Service_UsoSvc       = $live.UsoSvcStart
         Service_WaaSMedicSvc = $live.WaaSMedicStart
         RebootTasks          = $live.RebootTasks
-        RebootTasksLocked    = $live.AclLocked
         ActiveHoursKeeper    = $live.Keeper
     }
     $drifts = @()
@@ -1353,17 +1284,14 @@ function Invoke-StandardRebootBlock {
     Disable-RebootTasks
 }
 
-# Core of the Strict Lock, shared by its menu option and Quick Setup. Starts by removing any older lock.
+# Core of the Strict Block, shared by its menu option and Quick Setup.
 function Invoke-StrictRebootBlock {
-    Unlock-RebootTaskAcls
     Invoke-StandardRebootBlock -SweepTasks
-    $lockedNames = @(Lock-RebootTaskAcls)
     $state = Get-LiveState
     foreach ($t in @($state.Tasks | Where-Object { $_.State -eq "Unreadable" })) {
         Add-StepFailure "Task '$($t.Name)' cannot be read by Windows: $($t.Message)"
     }
     if ($state.AutoRebootMode -notmatch "^Strict") { Add-StepFailure "Resulting protection level: $($state.AutoRebootMode)" }
-    return $lockedNames
 }
 
 function Set-AutoRebootStandard {
@@ -1385,8 +1313,8 @@ function Set-AutoRebootStandard {
             "manually restart your PC."
             "This is NOT an absolute guarantee. Windows 11, Home editions and Notify Only"
             "mode may ignore the policies; the task and Active Hours parts still apply."
-            "For a PC that must never restart by itself, use Strict Hardened Lock [2]."
-            "If Strict was on, choosing Standard removes its locks and its hourly check."
+            "For a PC that must never restart by itself, use Strict Block [2]."
+            "If Strict was on, choosing Standard removes its hourly check of the tasks."
             "Windows may deny changes to these tasks, or enable them again later. Both"
             "cases are reported on screen and in the log."
         )
@@ -1400,125 +1328,10 @@ function Set-AutoRebootStandard {
     if (-not (Ensure-InitialBackup)) { return }
 
     Start-ChangeSet
-    Unlock-RebootTaskAcls
     Invoke-StandardRebootBlock
     $state = Get-LiveState
     if (-not $state.Protected) { Add-StepFailure "Resulting protection level: $($state.AutoRebootMode)" }
     Complete-ChangeSet -Action "REBOOT_STANDARD" -Details "Requested Standard Auto-Reboot Block ($($state.RebootTasks))." -SuccessMessage "Standard Auto-Reboot Block applied and verified ($($state.RebootTasks))."
-}
-
-# Harmless, disabled task without schedule, used only to try the lock on it.
-function Register-LockTestTask {
-    param([string]$Name)
-    $service = New-Object -ComObject "Schedule.Service"
-    $service.Connect()
-    $root = $service.GetFolder("\")
-    $definition = $service.NewTask(0)
-    $definition.RegistrationInfo.Description = "WinUpdateGuard: short test of the permission lock. Does nothing. Safe to delete."
-    $definition.Principal.UserId    = "S-1-5-18"
-    $definition.Principal.LogonType = 5
-    $definition.Settings.Enabled    = $false
-    $action = $definition.Actions.Create(0)
-    $action.Path      = Join-Path $env:SystemRoot "System32\cmd.exe"
-    $action.Arguments = "/c exit 0"
-    [void]$root.RegisterTaskDefinition($Name, $definition, 6, "S-1-5-18", $null, 5)
-}
-
-# Finds, on a harmless test task, a lock that Windows cannot undo and that keeps the task readable.
-function Select-LockMethod {
-    if ($null -ne $script:LockMethod) { return }
-    $script:LockMethod = ""
-    Write-Host "  Testing on a harmless task which lock this Windows accepts (a few seconds)..." -ForegroundColor Gray
-    $name = "WinUpdateGuard_LockTest"
-    $file = Join-Path $env:SystemRoot "System32\Tasks\$name"
-    $key  = "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\$name"
-    $created = $false
-    try {
-        Register-LockTestTask -Name $name
-        $created  = $true
-        $fileSddl = Get-FileSddl -FilePath $file
-        $keySddl  = Get-RegKeySddl -SubKeyPath $key
-        if (-not $fileSddl -or -not $keySddl) { throw "the test task could not be read" }
-
-        # Control: without a lock, SYSTEM must be able to enable the task. Otherwise the test proves nothing.
-        Invoke-TaskChangeAsSystem -Name $name -Enabled $true -InRoot
-        if (-not (Get-RootTaskFolder).GetTask($name).Enabled) { throw "the control step did not work" }
-        (Get-RootTaskFolder).GetTask($name).Enabled = $false
-
-        foreach ($method in @("File and registry", "File", "Registry")) {
-            $works = $false
-            try {
-                if ($method -match "File")     { Add-FileSystemDeny -FilePath $file }
-                if ($method -match "registry") { Add-RegKeySystemDeny -SubKeyPath $key }
-                if ((Get-RootTaskFolder).GetTask($name).Enabled) { throw "unexpected state" }
-                $refused = $false
-                try {
-                    Invoke-TaskChangeAsSystem -Name $name -Enabled $true -InRoot
-                } catch {
-                    if ($_.Exception.Message -notmatch "returned code") { throw }
-                    $refused = $true
-                }
-                $works = ($refused -and -not (Get-RootTaskFolder).GetTask($name).Enabled)
-            } catch {
-                $works = $false
-            } finally {
-                if ((Get-FileSddl -FilePath $file) -ne $fileSddl) { Set-FileSddl -FilePath $file -Sddl $fileSddl }
-                if ((Get-RegKeySddl -SubKeyPath $key) -ne $keySddl) { Set-RegKeySddl -SubKeyPath $key -Sddl $keySddl }
-            }
-            if ((Get-RootTaskFolder).GetTask($name).Enabled) { (Get-RootTaskFolder).GetTask($name).Enabled = $false }
-            if ($works) { $script:LockMethod = $method; break }
-        }
-    } catch {
-        Add-StepNote "The lock test could not be completed: $($_.Exception.Message)"
-    } finally {
-        if ($created) {
-            try {
-                (Get-RootTaskFolder).DeleteTask($name, 0)
-            } catch {
-                Add-StepFailure "Test task '$name' could not be deleted. It does nothing; delete it in Task Scheduler (taskschd.msc)."
-            }
-        }
-    }
-}
-
-# Locks only tasks that are off and whose permissions are saved; removes the lock if the task stops being readable.
-function Lock-RebootTaskAcls {
-    param([string]$OnlyName = "")
-    $lockedNames = @()
-    Select-LockMethod
-    if (-not $script:LockMethod) {
-        Add-StepNote "This Windows accepts no lock that keeps the restart tasks readable, so they are not locked. The hourly check turns them off again if Windows turns them on."
-        return $lockedNames
-    }
-    $backup = (Get-ToolData).Original
-
-    foreach ($t in @(Get-TaskStatusList -NamePattern "^Reboot")) {
-        if ($OnlyName -and $t.Name -ne $OnlyName) { continue }
-        if ($t.Locked) { $lockedNames += $t.Name; continue }
-        if ($t.State -notin @("Disabled", "NotRegistered")) {
-            Add-StepFailure "Task '$($t.Name)' was not locked because it is $($t.State); locking it now would freeze it that way."
-            continue
-        }
-        $useFile  = ($t.HasFile -and $script:LockMethod -match "File")
-        $useCache = ($t.HasCache -and $script:LockMethod -match "registry")
-        if (-not $useFile -and -not $useCache) { continue }
-        if (($useFile -and -not $backup.TaskFileSddl.$($t.Name)) -or ($useCache -and -not $backup.TaskCacheSddl.$($t.Name))) {
-            Add-StepNote "Task '$($t.Name)' was not locked because its original permissions are not in the backup. The hourly check covers it."
-            continue
-        }
-        try {
-            if ($useFile)  { Add-FileSystemDeny -FilePath (Join-Path $TaskFilesDir $t.Name) }
-            if ($useCache) { Add-RegKeySystemDeny -SubKeyPath "$TaskCacheTree\$($t.Name)" }
-            $after = @(Get-TaskStatusList | Where-Object { $_.Name -eq $t.Name })[0]
-            if (-not $after.Locked) { throw "the lock is not present when read back" }
-            if ($after.State -ne $t.State) { throw "Windows could no longer read the task" }
-            $lockedNames += $t.Name
-        } catch {
-            Add-StepNote "The lock on task '$($t.Name)' was removed again: $($_.Exception.Message). The hourly check covers it."
-            Restore-TaskPermissions -Name $t.Name -Backup $backup
-        }
-    }
-    return $lockedNames
 }
 
 # Original permissions from the backup; without them, removes only the SYSTEM deny entries.
@@ -1550,7 +1363,7 @@ function Restore-TaskPermissions {
     }
 }
 
-# Only touches tasks that carry our SYSTEM deny.
+# Removes the locks of older versions; tasks without them are not touched.
 function Unlock-RebootTaskAcls {
     param([string]$OnlyName = "")
     $backup = (Get-ToolData).Original
@@ -1572,7 +1385,7 @@ function Unlock-RebootTaskAcls {
 function Set-AutoRebootStrict {
     $info = @{
         Aggressive = $true
-        Title      = "Auto-Reboot Protection: Strict Hardened Lock (ACL)"
+        Title      = "Auto-Reboot Protection: Strict Block"
         WhatItDoes = @(
             "Applies ALL Standard protections: restart policies, the hourly 'WinUpdateGuard"
             "Active Hours Keeper' task (24-hour Active Hours) and disabled restart tasks."
@@ -1581,35 +1394,26 @@ function Set-AutoRebootStrict {
             "deleted right after."
             "Every hour, that same task also turns the restart tasks off again, in case"
             "Windows turned them on."
-            "Then denies Windows itself (the SYSTEM account) permission to change the Reboot,"
-            "Reboot_AC and Reboot_Battery tasks. It first tries this lock on a harmless task"
-            "of its own ('WinUpdateGuard_LockTest', deleted right after) and uses it only if"
-            "Windows can still read the tasks. If not, the hourly check does the work alone."
-            "Your original permissions are saved first."
         )
         Risks      = @(
-            "Modifies file and Registry permissions on Windows system task objects."
+            "The hourly task runs as SYSTEM, the account with the most rights on the PC."
             "Updates requiring a reboot will stay pending until YOU restart manually."
             "Still NOT an absolute guarantee: Windows can restart by other means."
-            "Before installing a major Windows version upgrade, temporarily revert this"
-            "lock so Windows Setup does not hit permission problems."
         )
         HowToUndo  = @(
             "In WinUpdateGuard: Main Menu -> [4] -> [3] Restore, or Option [9]"
-            "(restores the original saved permissions and task states)."
-            "Manually in Windows: remove the SYSTEM Deny permission on"
-            "C:\Windows\System32\Tasks\Microsoft\Windows\UpdateOrchestrator\Reboot*"
-            "and its TaskCache registry keys, then re-enable the tasks in Task Scheduler."
+            "(returns each task to its original state)."
+            "Manually in Windows: delete the 'WinUpdateGuard Active Hours Keeper' task in Task"
+            "Scheduler (taskschd.msc) and turn on the Reboot and USO_UxBroker tasks."
         )
     }
     if (-not (Confirm-TransparentAction @info)) { return }
     if (-not (Ensure-InitialBackup)) { return }
 
     Start-ChangeSet -AllowSystem
-    $lockedNames = @(Invoke-StrictRebootBlock)
+    Invoke-StrictRebootBlock
     $state = Get-LiveState
-    $lockText = if ($lockedNames.Count -gt 0) { $lockedNames -join ', ' } else { "none" }
-    Complete-ChangeSet -Action "REBOOT_STRICT_ACL" -Details "Requested Strict Hardened Reboot Lock (locked: $lockText; method: $($script:LockMethod); $($state.RebootTasks))." -SuccessMessage "Applied and verified: $($state.AutoRebootMode). Tasks locked: $lockText."
+    Complete-ChangeSet -Action "REBOOT_STRICT" -Details "Requested Strict Block ($($state.RebootTasks))." -SuccessMessage "Applied and verified: $($state.AutoRebootMode)."
 }
 
 # Recommended setup. Blocks restarts FIRST; only if that is verified, returns Windows Update, Store and Defender to how they worked before this tool.
@@ -1620,7 +1424,7 @@ function Set-UpdatesOnRestartsBlocked {
         WhatItDoes = @(
             "STEP 1 - Blocks automatic restarts. The same as Main Menu -> [4] -> [2]: restart"
             "policies, 24-hour Active Hours, restart tasks turned off (as SYSTEM if Windows"
-            "denies it to administrators), an hourly check, and a lock if Windows accepts it."
+            "denies it to administrators) and an hourly check that turns them off again."
             "STEP 2 - Only if step 1 is verified: Windows Update, Microsoft Store and Defender"
             "go back to how they worked on this PC before WinUpdateGuard. If this tool had"
             "turned off the update services, they are turned on again."
@@ -1642,7 +1446,7 @@ function Set-UpdatesOnRestartsBlocked {
 
     Start-ChangeSet -AllowSystem
     Write-Host "Step 1: blocking automatic restarts..." -ForegroundColor Cyan
-    $lockedNames = @(Invoke-StrictRebootBlock)
+    Invoke-StrictRebootBlock
     if (@($script:StepFailures).Count -gt 0) {
         Add-StepFailure "Step 2 was NOT done: updates were left as they were, because restarts are not fully blocked."
         Complete-ChangeSet -Action "QUICK_SETUP" -Details "Requested Updates ON, Restarts BLOCKED." -SuccessMessage ""
@@ -1658,8 +1462,7 @@ function Set-UpdatesOnRestartsBlocked {
     Restore-UpdateServices
 
     $state = Get-LiveState
-    $lockText = if ($lockedNames.Count -gt 0) { $lockedNames -join ", " } else { "none" }
-    Complete-ChangeSet -Action "QUICK_SETUP" -Details "Updates ON, Restarts BLOCKED (locked: $lockText; method: $($script:LockMethod))." -SuccessMessage "Updates are ON and automatic restarts are BLOCKED."
+    Complete-ChangeSet -Action "QUICK_SETUP" -Details "Updates ON, Restarts BLOCKED ($($state.RebootTasks))." -SuccessMessage "Updates are ON and automatic restarts are BLOCKED."
     Write-Host "  Restarts       : $($state.AutoRebootMode)" -ForegroundColor Gray
     Write-Host "  Windows Update : $($state.WindowsUpdateMode)" -ForegroundColor Gray
     Write-Host "  Store          : $($state.StoreUpdateMode)" -ForegroundColor Gray
@@ -1686,7 +1489,7 @@ function Remove-ProtectionWithoutBackup {
             "  - Sets Active Hours to 08:00-17:00."
             "  - Turns on the Reboot and USO_UxBroker tasks. Windows turns on Reboot_AC and"
             "    Reboot_Battery by itself when it needs them."
-            "  - Removes any lock from the restart tasks."
+            "  - Removes any lock left on the restart tasks by an older version."
             "If Windows denies a task change to administrators, that change is repeated as"
             "SYSTEM through a temporary task, deleted right after."
         )
@@ -1740,8 +1543,6 @@ function Set-AutoRebootDefault {
     $info = @{
         Title      = "Remove Auto-Reboot Protection"
         WhatItDoes = @(
-            "Removes any SYSTEM Deny lock on UpdateOrchestrator restart tasks and puts"
-            "back their original permissions."
             "Removes the restart-related Windows Update policies and deletes the hourly"
             "'WinUpdateGuard Active Hours Keeper' task."
             "Returns Active Hours and each restart task to the state they had on this PC"
@@ -1753,7 +1554,7 @@ function Set-AutoRebootDefault {
             "updates are installed. If a restart is already pending, save your work first."
         )
         HowToUndo  = @(
-            "Re-apply Standard Block or Strict Hardened Lock from Main Menu -> [4]."
+            "Re-apply Standard Block or Strict Block from Main Menu -> [4]."
         )
     }
     if (-not (Confirm-TransparentAction @info)) { return }
@@ -1966,7 +1767,6 @@ function Close-ManualUpdateSession {
         }
     }
     Disable-RebootTasks
-    if ($Saved.WasStrictReboot) { [void](Lock-RebootTaskAcls) }
     $state = Get-LiveState
     Complete-ChangeSet -Action "MANUAL_SESSION_END" -Details "Closed Manual Update Session." -SuccessMessage "Manual Update Session finished; the previous Windows Update state is back."
     $color = if ($state.Protected) { "Green" } else { "Red" }
@@ -1998,7 +1798,7 @@ function Start-ManualUpdateSession {
         Title      = "Manual Update Session"
         WhatItDoes = @(
             "Applies Auto-Reboot Protection FIRST (Standard Block, or keeps your Strict"
-            "Lock) and tells you if any part of it is not in effect."
+            "Block) and tells you if any part of it is not in effect."
             "Temporarily enables Windows Update (wuauserv) and Update Orchestrator"
             "(UsoSvc) so you can manually update Windows, Store apps or Defender."
             "When you finish with [0], returns Windows Update to its exact previous state"
@@ -2125,8 +1925,7 @@ function Get-ModeMeaning {
         }
         "Auto-Reboot" {
             switch -Regex ($Mode) {
-                "^Strict Hourly" { return "All restart blocks are on, and they are checked again every hour." }
-                "^Strict"   { return "All restart blocks are on, and Windows cannot easily undo them." }
+                "^Strict"   { return "All restart blocks are on, and they are checked again every hour." }
                 "^Standard" { return "All restart blocks are on, but Windows could turn a task back on." }
                 "^Partial"  { return "Some blocks are missing: Windows may still restart this PC by itself." }
                 default     { return "Nothing blocks restarts: Windows can restart this PC by itself." }
@@ -2238,8 +2037,8 @@ function Show-FullDiagnostics {
 
     Write-Host ""
     Write-Host "RESTART TASKS (jobs that Windows runs at certain times or events)" -ForegroundColor Cyan
-    Write-Host "  'Enabled' = Windows can use it. 'Disabled' = it cannot run. '[LOCKED]' = Windows" -ForegroundColor DarkGray
-    Write-Host "  cannot easily turn it back on. 'NotRegistered' = a leftover file that does nothing." -ForegroundColor DarkGray
+    Write-Host "  'Enabled' = Windows can use it. 'Disabled' = it cannot run." -ForegroundColor DarkGray
+    Write-Host "  'NotRegistered' = a leftover file that does nothing." -ForegroundColor DarkGray
     $taskInfo = @{
         "Reboot"         = "Restarts the PC to finish updates."
         "Reboot_AC"      = "The same, while plugged in to power."
@@ -2248,10 +2047,9 @@ function Show-FullDiagnostics {
     }
     if ($state.Tasks.Count -eq 0) { Write-Host "  (No restart tasks found on this PC)" }
     foreach ($t in $state.Tasks) {
-        $lockTag = if ($t.Locked) { "[LOCKED]" } else { "" }
         $color   = if ($t.State -in @("Enabled", "Unreadable")) { "Yellow" } else { "Green" }
         $what    = if ($taskInfo.ContainsKey($t.Name)) { $taskInfo[$t.Name] } else { "Another restart task of Windows Update." }
-        Write-Host ("  {0,-15} {1,-13} {2,-8} {3}" -f $t.Name, $t.State, $lockTag, $what) -ForegroundColor $color
+        Write-Host ("  {0,-15} {1,-13} {2}" -f $t.Name, $t.State, $what) -ForegroundColor $color
         if ($t.State -eq "Unreadable") { Write-Host "      Windows could not read it: $($t.Message)" -ForegroundColor Yellow }
     }
     $damaged = @(Get-TaskStatusList -NamePattern "." | Where-Object { $_.HasFile -ne $_.HasCache -or $_.State -eq "Unreadable" })
@@ -2414,9 +2212,9 @@ function Menu-AutoReboot {
     Write-Host "--- Configure Auto-Reboot Protection (Independent of Updates) ---" -ForegroundColor Cyan
     Write-Host "  (Each option shows affected tasks/policies, risks, and undo steps before applying)" -ForegroundColor DarkGray
     Write-Host "  [1] Standard Block       - Asks Windows not to restart: policies, 24h Active Hours, tasks off"
-    Write-Host "  [2] Strict Hardened Lock - [AGGRESSIVE] Standard + stops Windows from turning those tasks on"
+    Write-Host "  [2] Strict Block         - [AGGRESSIVE] Standard + turns those tasks off again every hour"
     Write-Host "                             (recommended if this PC must never restart by itself)"
-    Write-Host "  [3] Remove Protection    - Original Active Hours, tasks and permissions"
+    Write-Host "  [3] Remove Protection    - Original Active Hours and restart tasks"
     Write-Host "  [0] Back"
     $c = Read-Host "Select option"
     switch ($c) {
