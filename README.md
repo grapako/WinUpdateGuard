@@ -88,7 +88,7 @@ Choose option `9`, check that it ends in `[OK]`, and delete the folder.
 
 - **Tested on one PC**, with Windows 10 Pro 22H2. Windows 11 and Home editions are untested.
 - **No tool can guarantee that Windows will never restart or update.** Option `2` shows what is really active, and tells you if Windows changed something.
-- **Do not delete `WinUpdateGuard_Data.json`.** Without it, the tool cannot undo its changes.
+- **Do not delete `WinUpdateGuard_Data.json`.** Without it, the tool can still remove the restart block, but it cannot return to the settings you had before.
 - **On another PC**, download the tool again. The data file only works where it was created.
 - **On work or school PCs**, your organization's policies may override these settings.
 - **Your antivirus may warn you**, because the tool changes update settings and creates a SYSTEM task. You can read the code first.

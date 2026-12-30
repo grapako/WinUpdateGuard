@@ -17,7 +17,7 @@
 # METADATA & CONFIGURATION
 # ==============================================================================
 $ScriptName      = "WinUpdateGuard"
-$ScriptVersion   = "1.4.1"
+$ScriptVersion   = "1.4.2"
 $ScriptAuthor    = "Juan Ignacio Peralta / grapako"
 $ScriptAssistant = "Gemini Neon (High), Claude Opus 5.6 (High)"
 $DataFormat      = 4
@@ -970,7 +970,7 @@ function Get-ToolData {
     $data = $null
     try { $data = Get-Content -LiteralPath $DataFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch {}
     if ($null -eq $data -or $data.DataFormat -ne $DataFormat) {
-        throw "The data file is damaged or comes from another version: $DataFile"
+        throw "The data file is damaged or comes from another version: $DataFile. If you cannot recover it, delete it and open the tool again: the restart protection can still be removed."
     }
     if ($data.PcId -and $data.PcId -ne (Get-PcId)) {
         throw "WinUpdateGuard_Data.json in this folder belongs to ANOTHER PC. Copy only WinUpdateGuard.ps1 and Launch-WinUpdateGuard.bat to a separate folder for this PC."
@@ -1013,8 +1013,8 @@ function Ensure-InitialBackup {
     try {
         $sys   = Get-SystemInfo
         $state = Get-LiveState
-        if ($state.Keeper -ne "Off" -or @($state.Tasks | Where-Object { $_.Locked }).Count -gt 0) {
-            throw "this PC already has changes made by WinUpdateGuard whose original settings are not in the data file. Undo them first with the copy of the tool that made them."
+        if (Test-ProtectionPresent -State $state) {
+            throw "restart protection is on, but the file with your previous settings is missing. Remove the protection first with Main Menu -> [4] -> [3]; after that, every option works again."
         }
 
         $regSnapshot = @{}
@@ -1667,7 +1667,76 @@ function Set-UpdatesOnRestartsBlocked {
     Show-RestartPendingWarning
 }
 
+# Is our restart protection on this PC, whatever the data file says?
+function Test-ProtectionPresent {
+    param($State = (Get-LiveState))
+    return ($State.Keeper -ne "Off" -or @($State.Tasks | Where-Object { $_.Locked }).Count -gt 0)
+}
+
+# Used only when the data file is missing: removes the restart protection and leaves restarts as Windows
+# ships them. It does not guess the other settings; it lists the ones that may need attention.
+function Remove-ProtectionWithoutBackup {
+    $info = @{
+        Title      = "Remove Restart Protection (the file with your previous settings is missing)"
+        WhatItDoes = @(
+            "WinUpdateGuard_Data.json is missing, so your previous settings are unknown."
+            "Restarts will be left as Windows ships them instead:"
+            "  - Deletes the hourly 'WinUpdateGuard Active Hours Keeper' task."
+            "  - Removes the restart-related Windows Update policies."
+            "  - Sets Active Hours to 08:00-17:00."
+            "  - Turns on the Reboot and USO_UxBroker tasks. Windows turns on Reboot_AC and"
+            "    Reboot_Battery by itself when it needs them."
+            "  - Removes any lock from the restart tasks."
+            "If Windows denies a task change to administrators, that change is repeated as"
+            "SYSTEM through a temporary task, deleted right after."
+        )
+        Risks      = @(
+            "Windows will be allowed to restart your PC by itself again. If a restart is"
+            "pending, save your work first."
+            "Any Active Hours or restart policy you had set yourself is not recovered."
+        )
+        HowToUndo  = @("Turn the protection on again with Main Menu -> [1] or [4].")
+    }
+    if (-not (Confirm-TransparentAction @info)) { return }
+
+    Start-ChangeSet -AllowSystem
+    Unlock-RebootTaskAcls
+    Remove-ActiveHoursKeeper
+    foreach ($n in $RebootPolicyNames) { Remove-RegVal -Path $RegAU -Name $n }
+    foreach ($n in $RebootHoursNames)  { Remove-RegVal -Path $RegWU -Name $n }
+    foreach ($n in $RebootUxNames | Where-Object { $_ -notin @("ActiveHoursStart", "ActiveHoursEnd") }) { Remove-RegVal -Path $RegUX -Name $n }
+    Set-RegVal -Path $RegUX -Name "ActiveHoursStart" -Value 8 -Type "DWord"
+    Set-RegVal -Path $RegUX -Name "ActiveHoursEnd" -Value 17 -Type "DWord"
+    foreach ($t in @(Get-TaskStatusList)) {
+        if ($t.State -eq "Unreadable") {
+            Add-StepFailure "Task '$($t.Name)' could not be read: $($t.Message)"
+        } elseif ($t.State -eq "Disabled" -and $t.Name -in @("Reboot", "USO_UxBroker")) {
+            Set-RebootTaskEnabled -Name $t.Name -Enabled $true
+        }
+    }
+    if (Test-ProtectionPresent) { Add-StepFailure "Part of the restart protection is still on this PC." }
+    Complete-ChangeSet -Action "PROTECTION_REMOVED_NO_BACKUP" -Details "Removed restart protection without the data file; restarts are as Windows ships them." -SuccessMessage "Restart protection removed. Restarts are as Windows ships them."
+    Show-OtherChangedSettings
+}
+
+# Settings that this tool can change and are not at the Windows default. They may be yours, so they are only listed.
+function Show-OtherChangedSettings {
+    $state = Get-LiveState
+    $lines = @()
+    if ($state.WindowsUpdateMode -ne "Default")        { $lines += "Windows Update: $($state.WindowsUpdateMode). To reset it: Main Menu -> [3] -> [4]." }
+    if ((Get-RegVal -Path $RegStore -Name "AutoDownload") -eq 2) { $lines += "Microsoft Store: automatic app updates are off. To reset it: Main Menu -> [5] -> [2]." }
+    if ($state.DefenderMode -notmatch "^Default")      { $lines += "Defender: $($state.DefenderMode). To reset it: Main Menu -> [6] -> [3]." }
+    if ($lines.Count -eq 0) { return }
+    Write-Host "  These settings are not at the Windows default. They were left alone, because they" -ForegroundColor Yellow
+    Write-Host "  may be your own:" -ForegroundColor Yellow
+    foreach ($l in $lines) { Write-Host "    * $l" -ForegroundColor Yellow }
+}
+
 function Set-AutoRebootDefault {
+    if ($null -eq (Get-ToolData).Original -and (Test-ProtectionPresent)) {
+        Remove-ProtectionWithoutBackup
+        return
+    }
     $info = @{
         Title      = "Remove Auto-Reboot Protection"
         WhatItDoes = @(
@@ -2217,7 +2286,12 @@ function Show-FullDiagnostics {
 # Returns to the original state of this PC (not to the Windows defaults) and shows it before asking.
 function Restore-AllSettings {
     if ($null -eq (Get-ToolData).Original) {
-        Write-Host "[INFO] Nothing to restore: WinUpdateGuard has no changes on this PC." -ForegroundColor Yellow
+        if (Test-ProtectionPresent) {
+            Remove-ProtectionWithoutBackup
+            return
+        }
+        Write-Host "[INFO] There are no saved settings to restore, and restart protection is off." -ForegroundColor Yellow
+        Show-OtherChangedSettings
         return
     }
     $backup = (Get-ToolData).Original
