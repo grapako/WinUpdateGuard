@@ -1,90 +1,116 @@
+<div align="center">
+
 # WinUpdateGuard
 
-A PowerShell tool that stops Windows 10 and 11 from restarting by themselves after an update, without turning updates off.
+### Disable Windows automatic updates, block automatic restarts, or both
 
-You install updates as usual and restart when you choose. It can also change how Windows Update, Microsoft Store and Windows Defender update, but that is optional.
+A free PowerShell tool for Windows 10 and 11, with a simple menu and a way to undo every change.
 
-## Before you use it
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
+![PowerShell 5.1](https://img.shields.io/badge/PowerShell-5.1-5391FE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-- It lowers the chance of an automatic restart. **It cannot guarantee that Windows will never restart.**
-- An update that needs a restart does not protect you until you restart.
-- It has been tested on **one PC**, with Windows 10 Pro 22H2. Windows 11 and Home editions are untested.
-- It changes system settings and needs administrator rights.
+**[Download ZIP](https://github.com/grapako/WinUpdateGuard/archive/refs/heads/main.zip)** &nbsp;•&nbsp; **[Report a problem](https://github.com/grapako/WinUpdateGuard/issues)**
 
-## Install
+</div>
 
-1. Select **Code > Download ZIP** and extract it to the folder where you want to keep it.
-2. Double-click `Launch-WinUpdateGuard.bat` and accept the administrator prompt.
+---
 
-There is nothing else to install. It uses Windows PowerShell 5.1, which comes with Windows.
+## What do you want to do?
 
-## Use
+| | Goal | Menu option |
+|:---:|---|---|
+| 🚫 | **Disable all automatic updates** | `3` → `3` Strict Hard Lock |
+| 🔄 | **Keep updates on, but block automatic restarts** | `1` Quick Setup |
+| 🔒 | **Disable updates and block restarts** | `4` → `2`, then `3` → `3` |
+| 🔔 | Let Windows ask before downloading updates | `3` → `1` Notify Only |
+| ⏸️ | Pause updates for as long as you want (up to 7300 days) | `3` → `2` Extended Pause |
+| 🛍️ | Stop automatic Microsoft Store app updates | `5` → `1` |
+| 🛡️ | Reduce automatic Windows Defender definition updates | `6` → `1` |
+| 🔍 | See what is active and who restarted your PC | `2` Full Status |
+| ↩️ | **Undo everything** | `9` Restore |
 
-1. Choose **[1] Quick Setup**, read the screen and type `YES`.
-2. Choose **[2]** to see the result. It starts like this:
+## How to use it
+
+1. **[Download the ZIP](https://github.com/grapako/WinUpdateGuard/archive/refs/heads/main.zip)** and extract it to the folder where you want to keep it.
+2. Double-click **`Launch-WinUpdateGuard.bat`** and accept the administrator prompt.
+3. Choose an option from the menu:
 
 ```text
-CAN WINDOWS RESTART THIS PC BY ITSELF?
-  All the blocks this tool knows are on. It is not an absolute guarantee.
+  [1] Quick Setup: Updates ON, Restarts BLOCKED (recommended)
+  [2] View Full Status, Explained
+  [3] Configure Windows Update Mode
+  [4] Configure Auto-Reboot Protection
+  [5] Configure Microsoft Store Auto-Updates
+  [6] Configure Windows Defender Auto-Updates
+  [7] Manual Update Session (with Auto-Reboot Protection)
+  [8] View History of Changes
+  [9] Restore the Original State of This PC
+  [0] Exit
 ```
 
-The rest of the menu:
+Before each change, the tool shows what it will do, the risks and how to undo it. Nothing else needs to be installed.
 
-| Option | Purpose |
+> [!IMPORTANT]
+> With updates disabled, Windows does not get security patches and Microsoft Store cannot update apps. Use option `7` to update when you choose; it disables updates again when you finish.
+
+## How it works
+
+| Function | Method |
 |---|---|
-| [3] to [6] | Change Windows Update, restart protection, Store or Defender separately |
-| [7] | Turn updates on for a while, then return to the previous setting |
-| [8] | See what the tool changed |
-| [9] | Return to the settings this PC had before |
+| **Disable updates** | Sets the Windows Update policy and turns off the `wuauserv`, `UsoSvc` and `WaaSMedicSvc` services |
+| **Block restarts** | Turns off the Windows restart tasks, sets the restart policies and keeps the current time inside Active Hours |
+| **Keep the block active** | An hourly scheduled task turns the restart tasks off again if Windows turns them on |
+| **Undo** | Saves your previous settings before the first change |
 
-Every option shows what it will change, the risks and how to undo it before asking for confirmation.
+<details>
+<summary><b>What it adds to your PC</b></summary>
 
-## What it changes
+<br>
 
-Quick Setup:
-
-- **Keeps the current time inside Active Hours**, when Windows avoids restarting for updates. Windows limits them to 18 hours, so an hourly task moves them.
-- **Turns off four Windows restart tasks**: `Reboot`, `Reboot_AC`, `Reboot_Battery` and `USO_UxBroker`. The hourly task turns them off again if Windows turns them on.
-- **Tries to stop Windows from editing** the three `Reboot` tasks. Not every PC accepts this. If it fails, the hourly task still runs.
-- **Sets the Windows Update restart policies.** Windows may ignore some of them, mainly on Windows 11 and Home.
-
-It adds two things to your PC:
-
-- A scheduled task, `WinUpdateGuard Active Hours Keeper`, which runs as SYSTEM.
-- A file, `WinUpdateGuard_Data.json`, in the tool's folder, with your previous settings and the history.
+- **A scheduled task**, `WinUpdateGuard Active Hours Keeper`, only while restarts are blocked. It runs every hour as SYSTEM.
+- **A file**, `WinUpdateGuard_Data.json`, in the tool's folder, with your previous settings and the history.
 
 The tool does not send data anywhere.
 
-## Uninstall
+</details>
 
-Choose **[9]**, check that it ends in `[OK]`, and delete the folder.
+<details>
+<summary><b>How to uninstall it</b></summary>
 
-## Known limitations
+<br>
 
-- **Keep `WinUpdateGuard_Data.json`.** Without it, the tool cannot undo its changes.
-- That file only works on the PC that created it. For another PC, download the tool again.
-- On work or school PCs, your organization's policies may override these settings.
-- Use [9] before a major Windows upgrade and run Quick Setup again afterwards.
-- Your antivirus may warn you, because the tool changes update settings and creates a SYSTEM task. You can read the code before running it.
+Choose option `9`, check that it ends in `[OK]`, and delete the folder.
 
-## Problems and suggestions
+</details>
 
-Open an [issue](https://github.com/grapako/WinUpdateGuard/issues). Include your Windows version and the text shown by option [2]. Remove your PC and user names first.
+## Good to know
 
-Results from Windows 11 and Home are especially useful.
+- **Tested on one PC**, with Windows 10 Pro 22H2. Windows 11 and Home editions are untested.
+- **No tool can guarantee that Windows will never restart or update.** Option `2` shows what is really active, and tells you if Windows changed something.
+- **Do not delete `WinUpdateGuard_Data.json`.** Without it, the tool cannot undo its changes.
+- **On another PC**, download the tool again. The data file only works where it was created.
+- **On work or school PCs**, your organization's policies may override these settings.
+- **Your antivirus may warn you**, because the tool changes update settings and creates a SYSTEM task. You can read the code first.
+
+Have you tried it on Windows 11 or Home? [Tell me how it went](https://github.com/grapako/WinUpdateGuard/issues). Include the text of option `2`, without your PC and user names.
 
 ## Related projects
 
-These projects cover parts of the same problem and were used as references:
+| Project | Topic |
+|---|---|
+| [tsgrgo/windows-update-disabler](https://github.com/tsgrgo/windows-update-disabler) | Disabling the update services |
+| [Hit-Mickey/windows-disable-update](https://github.com/Hit-Mickey/windows-disable-update), [Aetherinox/pause-windows-updates](https://github.com/Aetherinox/pause-windows-updates) | Long update pauses |
+| [Maimer/update-active-hours](https://github.com/Maimer/update-active-hours), [TechTank/AlwaysActiveHours](https://github.com/TechTank/AlwaysActiveHours) | Moving Active Hours |
+| [SCUR0/PowerShell-Scripts](https://github.com/SCUR0/PowerShell-Scripts) | Permissions of the restart task |
+| [ChrisTitusTech/winutil](https://github.com/ChrisTitusTech/winutil), [Armindus/SUD-optimizer](https://github.com/Armindus/SUD-optimizer) | Update policies |
 
-- [SCUR0/PowerShell-Scripts](https://github.com/SCUR0/PowerShell-Scripts): permissions of the restart task
-- [Maimer/update-active-hours](https://github.com/Maimer/update-active-hours) and [TechTank/AlwaysActiveHours](https://github.com/TechTank/AlwaysActiveHours): moving Active Hours
-- [tsgrgo/windows-update-disabler](https://github.com/tsgrgo/windows-update-disabler): disabling the update services
-- [Hit-Mickey/windows-disable-update](https://github.com/Hit-Mickey/windows-disable-update) and [Aetherinox/pause-windows-updates](https://github.com/Aetherinox/pause-windows-updates): long update pauses
-- [ChrisTitusTech/winutil](https://github.com/ChrisTitusTech/winutil) and [Armindus/SUD-optimizer](https://github.com/Armindus/SUD-optimizer): update policies
+---
 
-## Author and license
+<div align="center">
 
-Juan Ignacio Peralta ([grapako](https://github.com/grapako)). Written with the assistance of Gemini Neon (High) and Claude Opus 5.6 (High).
+Made by **Juan Ignacio Peralta** ([grapako](https://github.com/grapako)), with the assistance of Gemini Neon (High) and Claude Opus 5.6 (High).
 
-[MIT License](LICENSE). No warranty.
+[MIT License](LICENSE) • No warranty
+
+</div>
