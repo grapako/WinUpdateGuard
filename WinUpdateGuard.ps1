@@ -17,7 +17,7 @@
 # METADATA & CONFIGURATION
 # ==============================================================================
 $ScriptName      = "WinUpdateGuard"
-$ScriptVersion   = "1.5.0"
+$ScriptVersion   = "1.5.1"
 $ScriptAuthor    = "Juan Ignacio Peralta / grapako"
 $ScriptAssistant = "Gemini Neon (High), Claude Opus 5.6 (High)"
 $DataFormat      = 4
@@ -1462,7 +1462,18 @@ function Set-UpdatesOnRestartsBlocked {
     Restore-UpdateServices
 
     $state = Get-LiveState
-    Complete-ChangeSet -Action "QUICK_SETUP" -Details "Updates ON, Restarts BLOCKED ($($state.RebootTasks))." -SuccessMessage "Updates are ON and automatic restarts are BLOCKED."
+    # Say "Updates are ON" only if it is true: this PC may have had them off before WinUpdateGuard.
+    $updatesOff = ($state.WindowsUpdateMode -match "^(Automatic Updates Off|Partial Lock|Strict|Extended UX Pause)")
+    if ($updatesOff) {
+        $script:StepNotes += "Automatic updates were already off or paused on this PC before WinUpdateGuard, so they stay that way."
+        $script:StepNotes += "If you want Windows to update by itself: Main Menu -> [3] -> [4]. Restarts stay blocked."
+        $details = "Restarts BLOCKED ($($state.RebootTasks)). Updates left as they were before WinUpdateGuard: $($state.WindowsUpdateMode)."
+        $message = "Automatic restarts are BLOCKED. Updates are as they were before WinUpdateGuard (not automatic)."
+    } else {
+        $details = "Updates ON, Restarts BLOCKED ($($state.RebootTasks))."
+        $message = "Updates are ON and automatic restarts are BLOCKED."
+    }
+    Complete-ChangeSet -Action "QUICK_SETUP" -Details $details -SuccessMessage $message
     Write-Host "  Restarts       : $($state.AutoRebootMode)" -ForegroundColor Gray
     Write-Host "  Windows Update : $($state.WindowsUpdateMode)" -ForegroundColor Gray
     Write-Host "  Store          : $($state.StoreUpdateMode)" -ForegroundColor Gray
